@@ -2,7 +2,20 @@
 
 Requirements: Go 1.26 (`GOTOOLCHAIN=auto` fetches the toolchain from `go.mod`), Docker for integration tests, `grpcurl` for manual calls, `golangci-lint` v2.
 
-Commands run on 2026-11-13 for the standards change (host: Go 1.22 with `GOTOOLCHAIN=auto` selecting 1.26.10):
+Commands run on 2026-12-04 (`GOTOOLCHAIN=auto`, Go 1.26.11):
+
+| Command | Result |
+|---|---|
+| `go vet ./...` (also `-tags integration`), `go test -race -count=1 ./...` | passed (4 packages with tests) |
+| `go test -race -count=1 -tags integration ./tests/integration/` with `postgres:17-alpine`, `apache/kafka:4.3.2` and `TEST_KAFKA_CONTAINER` | 23 passed, the 5 secured Kafka tests skipped |
+| Secured Kafka tests (below) | 5 passed |
+| `golangci-lint run ./...` and `--build-tags integration` (v2.14.0) | 0 issues |
+| `gofmt -l .`, `go mod tidy -diff`, `actionlint` | no findings |
+| `govulncheck ./...`, `gosec -exclude-generated ./...` (2.29.0) | no vulnerabilities; 0 issues |
+| `docker build --platform linux/amd64`, Trivy 0.76.0 (HIGH, CRITICAL) | built; 0 findings |
+| `mkdocs build --strict`, link check | passed |
+
+Earlier, 2026-11-13, for the standards change (host: Go 1.22 with `GOTOOLCHAIN=auto` selecting 1.26.10):
 
 | Command | Result |
 |---|---|
@@ -10,6 +23,24 @@ Commands run on 2026-11-13 for the standards change (host: Go 1.22 with `GOTOOLC
 | `golangci-lint run ./...` and `golangci-lint run --build-tags integration ./...` (golangci-lint v2.14.0 as pinned by the shared pipeline, `.golangci.yaml`) | 0 issues, run 2026-11-22 |
 | `gofmt -l .` | no files listed |
 | `mkdocs build --strict` (mkdocs 1.6.1, mkdocs-techdocs-core 1.7.1, Python 3.12 venv made with uv) | passed |
+
+## Secured Kafka tests
+
+`tests/integration/kafka_secure_test.go` needs a broker that allows only SASL/SCRAM over TLS and enforces ACLs as the cluster does: topic `orders.placed` declared, user `order-service` with `Read` and `Describe` on it and `Read` on the group `order-service`, user `checkout-service` with `Write`. The workspace's `local/compose.secure.yaml` provides one (`local/secure/gen-secrets.sh` once, then `docker compose -f local/compose.yaml -f local/compose.secure.yaml up -d kafka kafka-init order-db`). Its broker is reachable only inside the compose network (it advertises `kafka:9092`), so the test binary runs there, and order-service itself must be stopped (the tests use its group):
+
+```bash
+CGO_ENABLED=1 go test -race -c -tags integration,netgo,osusergo -ldflags '-linkmode external -extldflags "-static"' \
+  -o /tmp/order-secure.test ./tests/integration/
+G=local/secure/generated      # in the workspace
+docker run --rm --network <project>_default -v /tmp/order-secure.test:/secure.test:ro -v "$PWD/$G/public/ca.crt:/ca.crt:ro" \
+  -e TEST_DATABASE_URL='postgres://order:order@order-db:5432/postgres?sslmode=disable' \
+  -e TEST_KAFKA_SECURE_BROKERS=kafka:9092 -e TEST_KAFKA_SECURE_CA_FILE=/ca.crt \
+  -e TEST_KAFKA_SECURE_PASSWORD="$(sed -n 's/^ORDER_KAFKA_PASSWORD=//p' $G/env/kafka-init.env)" \
+  -e TEST_KAFKA_SECURE_PRODUCER_PASSWORD="$(sed -n 's/^CHECKOUT_KAFKA_PASSWORD=//p' $G/env/kafka-init.env)" \
+  alpine:3.24 /secure.test -test.v -test.count=1 -test.run SecureKafka
+```
+
+They cover: consuming as the service's user, that this user cannot create topics, and that a wrong password, a wrong CA, a foreign topic and a foreign group each give an error that names what to check, without the password in it.
 
 ## What the earlier author ran (recorded, not re-run for this page)
 
@@ -59,6 +90,8 @@ The smoke run of the image (with the 5/10/15 s offsets) checked: health `SERVING
 Regenerate the Go code after editing the proto: `protoc -I proto --go_out=proto --go_opt=paths=source_relative --go-grpc_out=proto --go-grpc_opt=paths=source_relative proto/orders.proto` (protoc 3.21.12, protoc-gen-go 1.36.11, protoc-gen-go-grpc 1.6.1).
 
 ## Kafka consumer: what was run and what was not (earlier author)
+
+This section describes the consumer as it was before [decision 4](adr/0004-secured-kafka-declared-topic.md) (it then created the topic and had no TLS/SASL).
 
 What was run and what was not:
 

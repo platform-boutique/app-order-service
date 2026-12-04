@@ -1,6 +1,6 @@
 # 3. A Kafka consumer confirms orders from `orders.placed`
 
-Status: accepted (reconstructed from the code and the earlier README).
+Status: accepted (reconstructed from the code and the earlier README). Partly replaced by [decision 4](0004-secured-kafka-declared-topic.md): the consumer no longer creates the topic, and TLS/SASL are supported.
 
 ## Context
 
