@@ -153,18 +153,18 @@ func TestSecureKafkaServiceUserCannotCreateTopics(t *testing.T) {
 // A topic or group the user has no rights on (wrong KAFKA_TOPIC_PREFIX or KAFKA_CONSUMER_GROUP) is named as such.
 func TestSecureKafkaMissingRightsAreAClearError(t *testing.T) {
 	k := secureBroker(t)
-	err, _ := pollError(t, k.config(map[string]string{"KAFKA_TOPIC_PREFIX": "nope."}))
+	_, err := pollError(t, k.config(map[string]string{"KAFKA_TOPIC_PREFIX": "nope."}))
 	if err == nil || !strings.Contains(err.Error(), "Read and Describe on the topic") {
 		t.Errorf("foreign topic: %v", err)
 	}
-	err, _ = pollError(t, k.config(map[string]string{"KAFKA_CONSUMER_GROUP": uniq("not-my-group")}))
+	_, err = pollError(t, k.config(map[string]string{"KAFKA_CONSUMER_GROUP": uniq("not-my-group")}))
 	if err == nil || !strings.Contains(err.Error(), "Read on the consumer group") {
 		t.Errorf("foreign group: %v", err)
 	}
 }
 
 // pollError starts a source with cfg and returns the first error Poll reports, plus everything that was logged.
-func pollError(t *testing.T, cfg events.Config) (error, string) {
+func pollError(t *testing.T, cfg events.Config) (string, error) {
 	t.Helper()
 	var logs syncBuffer
 	l := logrus.New()
@@ -184,13 +184,13 @@ func pollError(t *testing.T, cfg events.Config) (error, string) {
 	}
 	t.Logf("Poll after %s: %v", time.Since(start).Round(time.Millisecond), err)
 	_ = src.Finish(ctx, nil)
-	return err, logs.String()
+	return logs.String(), err
 }
 
 func TestSecureKafkaWrongPasswordIsAClearError(t *testing.T) {
 	k := secureBroker(t)
 	const wrong = "wrong-password-3f9a1c"
-	err, logs := pollError(t, k.config(map[string]string{"KAFKA_SASL_PASSWORD": wrong}))
+	logs, err := pollError(t, k.config(map[string]string{"KAFKA_SASL_PASSWORD": wrong}))
 	if err == nil || !strings.Contains(err.Error(), "check KAFKA_SASL_USERNAME, KAFKA_SASL_PASSWORD") {
 		t.Errorf("error without the hint: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestSecureKafkaWrongPasswordIsAClearError(t *testing.T) {
 
 func TestSecureKafkaWrongCAIsAClearError(t *testing.T) {
 	k := secureBroker(t)
-	err, logs := pollError(t, k.config(map[string]string{"KAFKA_SSL_CA_FILE": otherCA(t)}))
+	logs, err := pollError(t, k.config(map[string]string{"KAFKA_SSL_CA_FILE": otherCA(t)}))
 	if err == nil || !strings.Contains(err.Error(), "check KAFKA_SSL_CA_FILE") {
 		t.Errorf("error without the hint: %v", err)
 	}
