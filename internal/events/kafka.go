@@ -48,7 +48,7 @@ func NewKafkaSource(cfg Config, log *logrus.Logger) (Source, error) {
 		kgo.BlockRebalanceOnPoll(),
 		// a topic that does not exist yet (nobody has published) is picked up within this time once it appears
 		kgo.MetadataMaxAge(15*time.Second),
-		kgo.WithLogger(kgoLogger{log}),
+		kgo.WithLogger(kgoLogger{l: log, limit: obs.NewRepeatLimiter(kafkaRepeatWindow)}),
 	)...)
 	if err != nil {
 		return nil, fmt.Errorf("kafka client: %w", err)
@@ -144,6 +144,7 @@ func (s *kgoSource) Poll(ctx context.Context) ([]Record, error) {
 	}
 	var errs []error
 	topicMissing := false
+	seen := map[string]bool{}
 	fetches.EachError(func(topic string, partition int32, err error) {
 		if errors.Is(err, kerr.UnknownTopicOrPartition) || errors.Is(err, kerr.UnknownTopicID) {
 			topicMissing = true
@@ -153,7 +154,10 @@ func (s *kgoSource) Poll(ctx context.Context) ([]Record, error) {
 		if !errors.As(err, &group) { // a group error belongs to no partition
 			err = fmt.Errorf("%s/%d: %w", topic, partition, err)
 		}
-		errs = append(errs, withHint(err))
+		if !seen[err.Error()] { // the client queues the same group error once per attempt made since the last poll
+			seen[err.Error()] = true
+			errs = append(errs, withHint(err))
+		}
 	})
 	var out []Record
 	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
@@ -194,8 +198,15 @@ func (s *kgoSource) Finish(ctx context.Context, handled []Record) error {
 
 func (s *kgoSource) Close() { s.cl.CloseAllowingRebalance() }
 
+// kafkaRepeatWindow is how often the same warning of the Kafka client is written while it goes on (an outage repeats
+// them on every attempt; the consumer's own warnings are paced by its backoff).
+const kafkaRepeatWindow = 30 * time.Second
+
 // kgoLogger passes franz-go's warnings and errors to logrus (its info/debug chatter stays off).
-type kgoLogger struct{ l *logrus.Logger }
+type kgoLogger struct {
+	l     *logrus.Logger
+	limit *obs.RepeatLimiter // nil = every line
+}
 
 // Level follows the logrus level, but never goes below warn: info and debug chatter only with a debug/trace logger.
 func (k kgoLogger) Level() kgo.LogLevel {
@@ -211,6 +222,15 @@ func (k kgoLogger) Log(level kgo.LogLevel, msg string, keyvals ...any) {
 	f := logrus.Fields{}
 	for i := 0; i+1 < len(keyvals); i += 2 {
 		f[fmt.Sprint(keyvals[i])] = keyvals[i+1]
+	}
+	if level == kgo.LogLevelWarn || level == kgo.LogLevelError {
+		held, ok := k.limit.Allow(msg)
+		if !ok {
+			return
+		}
+		if held > 0 {
+			f["suppressed"] = held
+		}
 	}
 	e := k.l.WithFields(f)
 	switch level {

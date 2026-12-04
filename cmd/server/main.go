@@ -119,7 +119,10 @@ func run(port, dsn string) error {
 	defer stop()
 
 	// --- Database: migrate (retrying until the DB is reachable), then watch it ---
-	go watchDatabase(ctx, pool, store, svc, healthSrv)
+	go func() {
+		defer obs.LogPanic(log)
+		watchDatabase(ctx, pool, store, svc, healthSrv)
+	}()
 
 	// --- Kafka: orders.placed consumer (self-healing confirm), only with KAFKA_BROKERS set; stopped before the pool closes ---
 	stopKafka, err := startKafka(ctx, svc)
@@ -130,6 +133,7 @@ func run(port, dsn string) error {
 
 	serveErr := make(chan error, 1)
 	go func() {
+		defer obs.LogPanic(log)
 		log.Infof("starting grpc server on %s", listener.Addr().String())
 		serveErr <- srv.Serve(listener)
 	}()

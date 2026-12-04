@@ -244,7 +244,11 @@ func Start(ctx context.Context, c *Consumer) *Group {
 	ctx, cancel := context.WithCancel(ctx)
 	g := &Group{cancel: cancel}
 	g.wg.Add(1)
-	go func() { defer g.wg.Done(); c.Run(ctx) }()
+	go func() {
+		defer obs.LogPanic(c.Log)
+		defer g.wg.Done()
+		c.Run(ctx)
+	}()
 	return g
 }
 
