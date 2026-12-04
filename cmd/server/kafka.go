@@ -41,7 +41,7 @@ func startKafka(ctx context.Context, svc *orders.Service) (stop func(time.Durati
 		Metrics: events.NewMetrics(prometheus.DefaultRegisterer),
 	}
 	g := events.Start(ctx, c)
-	log.Infof("kafka consumer started: topic %s, group %s, %d broker(s), %s; the topic is created if missing", cfg.Topic, cfg.Group, len(cfg.Brokers), cfg.Security.Describe())
+	log.Infof("kafka consumer started: topic %s, group %s, %d broker(s), %s", cfg.Topic, cfg.Group, len(cfg.Brokers), cfg.Security.Describe())
 	return g.Stop, nil
 }
 

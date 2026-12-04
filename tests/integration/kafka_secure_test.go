@@ -23,6 +23,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -36,7 +37,9 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/sasl/scram"
 )
 
@@ -124,6 +127,39 @@ func TestSecureKafkaConsumesAsTheServiceUser(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), k.password) {
 		t.Error("the password is in the log")
+	}
+}
+
+// KF-8: the service's user cannot create topics at all (the service does not try; this is the broker's side).
+func TestSecureKafkaServiceUserCannotCreateTopics(t *testing.T) {
+	k := secureBroker(t)
+	cl := k.client(t, "order-service", k.password)
+	ctx, cancel := context.WithTimeout(context.Background(), kafkaWait)
+	defer cancel()
+	topic := uniq("must.not.exist")
+	req := kmsg.NewPtrCreateTopicsRequest()
+	rt := kmsg.NewCreateTopicsRequestTopic()
+	rt.Topic, rt.NumPartitions, rt.ReplicationFactor = topic, 1, 1
+	req.Topics = append(req.Topics, rt)
+	resp, err := req.RequestWith(ctx, cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := kerr.ErrorForCode(resp.Topics[0].ErrorCode); !errors.Is(got, kerr.TopicAuthorizationFailed) {
+		t.Errorf("create as order-service: %v, want TOPIC_AUTHORIZATION_FAILED", got)
+	}
+}
+
+// A topic or group the user has no rights on (wrong KAFKA_TOPIC_PREFIX or KAFKA_CONSUMER_GROUP) is named as such.
+func TestSecureKafkaMissingRightsAreAClearError(t *testing.T) {
+	k := secureBroker(t)
+	err, _ := pollError(t, k.config(map[string]string{"KAFKA_TOPIC_PREFIX": "nope."}))
+	if err == nil || !strings.Contains(err.Error(), "Read and Describe on the topic") {
+		t.Errorf("foreign topic: %v", err)
+	}
+	err, _ = pollError(t, k.config(map[string]string{"KAFKA_CONSUMER_GROUP": uniq("not-my-group")}))
+	if err == nil || !strings.Contains(err.Error(), "Read on the consumer group") {
+		t.Errorf("foreign group: %v", err)
 	}
 }
 

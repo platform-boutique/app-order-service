@@ -525,10 +525,28 @@ func TestConsumerWaitsForAMissingTopicAtInfoLevelWithoutGrowingBackoff(t *testin
 	if len(d) != 3 || d[0] != 2*time.Second || d[1] != 2*time.Second || d[2] != 2*time.Second {
 		t.Errorf("waits %v, want 3 x 2s", d)
 	}
-	if strings.Contains(r.logs.String(), "level=warning") || !strings.Contains(r.logs.String(), "waiting for topic") {
-		t.Errorf("a missing topic must be logged at info only: %s", r.logs.String())
+	if strings.Contains(r.logs.String(), "level=warning") || strings.Count(r.logs.String(), "level=info") != 1 {
+		t.Errorf("a short wait for a topic must be one info line: %s", r.logs.String())
 	}
 	if len(h.called()) != 1 {
 		t.Errorf("record after the topic appeared was not handled: %v", h.called())
+	}
+}
+
+// A topic that stays away (never declared, wrong prefix) is warned about now and then, not on every check.
+func TestConsumerRemindsOfATopicThatStaysMissing(t *testing.T) {
+	src := newFakeSource([]Record{rec(0, 0, eventJSON("a"))})
+	missing := fmt.Errorf("%w: orders.placed", ErrTopicNotAvailable)
+	for range 2*topicReminderEvery + 1 {
+		src.pollErrs = append(src.pollErrs, missing)
+	}
+	r := newRig(src, &fakeHandler{})
+	r.run(t)
+	r.stop(t)
+	if got := strings.Count(r.logs.String(), "level=warning"); got != 2 {
+		t.Errorf("%d warnings after %d checks, want 2: %s", got, 2*topicReminderEvery+1, r.logs.String())
+	}
+	if got := strings.Count(r.logs.String(), "level=info"); got != 1 {
+		t.Errorf("%d info lines, want 1", got)
 	}
 }

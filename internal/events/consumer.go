@@ -30,8 +30,8 @@ type Record struct {
 var ErrSourceClosed = errors.New("record source closed")
 
 // ErrTopicNotAvailable is returned (wrapped) by Poll while the topic does not exist yet or has no leader yet
-// (UNKNOWN_TOPIC_OR_PARTITION): nobody has published, or the broker is still creating it. Not a failure: the consumer
-// logs it at info and asks again after TopicWait.
+// (UNKNOWN_TOPIC_OR_PARTITION): whoever declares the topic has not done it yet, or the broker is still creating it. Not
+// a failure: the consumer asks again after TopicWait and says so once, then now and then.
 var ErrTopicNotAvailable = errors.New("topic not available yet")
 
 // Source is where records come from and where offsets go back to. The Kafka implementation is NewKafkaSource;
@@ -46,6 +46,10 @@ type Source interface {
 	// Close leaves the group and releases the connections.
 	Close()
 }
+
+// topicReminderEvery is how many checks for a missing topic pass between two warnings about it (about a minute with
+// the default TopicWait). Counted, not timed.
+const topicReminderEvery = 30
 
 // Consumer runs the poll -> handle -> commit loop.
 type Consumer struct {
@@ -113,14 +117,22 @@ func (c *Consumer) defaults() {
 func (c *Consumer) Run(ctx context.Context) {
 	c.defaults()
 	defer c.Source.Close()
-	pollFailures := 0
+	pollFailures, topicChecks := 0, 0
 	for ctx.Err() == nil {
 		recs, err := c.Source.Poll(ctx)
 		if ctx.Err() != nil || errors.Is(err, ErrSourceClosed) {
 			return
 		}
 		if errors.Is(err, ErrTopicNotAvailable) && len(recs) == 0 {
-			c.Log.Infof("waiting for topic: %v", err)
+			topicChecks++
+			switch {
+			case topicChecks == 1:
+				c.Log.Infof("waiting for topic: %v; this service does not create it, asking again every %s", err, c.TopicWait)
+			case topicChecks%topicReminderEvery == 0:
+				c.Log.Warnf("still waiting for topic after %d checks: %v; is it declared, and is KAFKA_TOPIC_PREFIX right?", topicChecks, err)
+			default:
+				c.Log.Debugf("waiting for topic: %v", err)
+			}
 			if !c.Sleep(ctx, c.TopicWait) {
 				return
 			}
@@ -134,7 +146,7 @@ func (c *Consumer) Run(ctx context.Context) {
 			}
 			continue
 		}
-		pollFailures = 0
+		pollFailures, topicChecks = 0, 0
 		if len(recs) == 0 {
 			continue
 		}

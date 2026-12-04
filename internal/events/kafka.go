@@ -16,17 +16,17 @@ import (
 
 // kgoSource is the franz-go implementation of Source: one group member, offsets committed by hand.
 type kgoSource struct {
-	cl      *kgo.Client
-	creator requester // cl; tests inject a fake
-	log     *logrus.Logger
-	topic   string
-	// topicReady is set once the topic exists (or may not be created by this service); until then every Poll
-	// tries to create it. Poll is called by one goroutine, so no lock.
-	topicReady bool
+	cl    *kgo.Client
+	meta  requester // cl; tests inject a fake
+	log   *logrus.Logger
+	topic string
+	// topicSeen is true once the broker has described the topic; until then every Poll asks first. missing says that it
+	// was not there at least once. Poll is called by one goroutine, so no lock.
+	topicSeen, missing bool
 }
 
-// createTopicTimeout bounds one CreateTopics request.
-const createTopicTimeout = 10 * time.Second
+// describeTopicTimeout bounds one question about the topic.
+const describeTopicTimeout = 10 * time.Second
 
 // NewKafkaSource connects (lazily: an unreachable broker is not an error here, Poll reports it and the consumer backs
 // off) as a member of cfg.Group on Topic. A new group starts at the earliest offset. Auto commit is off and
@@ -53,69 +53,82 @@ func NewKafkaSource(cfg Config, log *logrus.Logger) (Source, error) {
 	if err != nil {
 		return nil, fmt.Errorf("kafka client: %w", err)
 	}
-	return &kgoSource{cl: cl, creator: cl, log: log, topic: cfg.Topic}, nil
+	return &kgoSource{cl: cl, meta: cl, log: log, topic: cfg.Topic}, nil
 }
 
-// requester is what ensureTopic needs from the client (*kgo.Client); tests inject a fake.
+// requester is what describeTopic needs from the client (*kgo.Client); tests inject a fake.
 type requester interface {
 	Request(ctx context.Context, req kmsg.Request) (kmsg.Response, error)
 }
 
-// errTopicNotAllowed means the broker refused to create the topic for this client (ACL). The topic may exist anyway.
-var errTopicNotAllowed = errors.New("not allowed to create the topic")
-
-// ensureTopic creates the topic when it is missing (CODE-09). Partition count and replication factor are the
-// broker's defaults (-1); an existing topic is left as it is. Concurrent starters are fine: TOPIC_ALREADY_EXISTS is
-// success.
-func ensureTopic(ctx context.Context, cl requester, topic string) error {
-	req := kmsg.NewCreateTopicsRequest()
-	rt := kmsg.NewCreateTopicsRequestTopic()
-	rt.Topic = topic
-	rt.NumPartitions = -1
-	rt.ReplicationFactor = -1
+// describeTopic asks the broker about the topic, which needs only the right to describe it. The topic is declared
+// outside the services (KF-8): nothing here creates it, and the request forbids the broker's automatic creation.
+// The question is asked because a fetch of a topic that is not there, or from a broker that refuses the client, just
+// stays silent.
+func describeTopic(ctx context.Context, cl requester, topic string) error {
+	req := kmsg.NewPtrMetadataRequest()
+	req.AllowAutoTopicCreation = false
+	rt := kmsg.NewMetadataRequestTopic()
+	rt.Topic = kmsg.StringPtr(topic)
 	req.Topics = append(req.Topics, rt)
-	req.TimeoutMillis = int32(createTopicTimeout / time.Millisecond)
-	resp, err := cl.Request(ctx, &req)
+	resp, err := cl.Request(ctx, req)
 	if err != nil {
-		return fmt.Errorf("create topic %s: %w", topic, err)
+		return fmt.Errorf("describe topic %s: %w", topic, err)
 	}
-	r, ok := resp.(*kmsg.CreateTopicsResponse)
+	r, ok := resp.(*kmsg.MetadataResponse)
 	if !ok {
-		return fmt.Errorf("create topic %s: unexpected response %T", topic, resp)
+		return fmt.Errorf("describe topic %s: unexpected response %T", topic, resp)
 	}
 	for _, t := range r.Topics {
 		switch ke := kerr.ErrorForCode(t.ErrorCode); {
-		case ke == nil, errors.Is(ke, kerr.TopicAlreadyExists):
-		case errors.Is(ke, kerr.TopicAuthorizationFailed):
-			return fmt.Errorf("%w %s: %v", errTopicNotAllowed, topic, ke)
+		case ke == nil:
+			if len(t.Partitions) > 0 {
+				return nil
+			}
+		case errors.Is(ke, kerr.UnknownTopicOrPartition), errors.Is(ke, kerr.LeaderNotAvailable):
+			return fmt.Errorf("%w: %s (%s)", ErrTopicNotAvailable, topic, kerrName(ke))
 		default:
-			return fmt.Errorf("create topic %s: %w", topic, ke)
+			return fmt.Errorf("describe topic %s: %w", topic, ke)
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrTopicNotAvailable, topic)
+}
+
+// kerrName is the protocol name of a broker error ("UNKNOWN_TOPIC_OR_PARTITION") without its long description.
+func kerrName(err error) string {
+	var ke *kerr.Error
+	if errors.As(err, &ke) {
+		return ke.Message
+	}
+	return err.Error()
+}
+
+// await returns nil once the broker has described the topic.
+func (s *kgoSource) await(ctx context.Context) error {
+	if s.topicSeen {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, describeTopicTimeout)
+	defer cancel()
+	if err := describeTopic(cctx, s.meta, s.topic); err != nil {
+		if errors.Is(err, ErrTopicNotAvailable) {
+			s.missing = true
+		}
+		return err
+	}
+	s.topicSeen = true
+	if s.missing {
+		s.missing = false
+		s.log.Infof("kafka topic %s is there now", s.topic)
+		if s.cl != nil {
+			s.cl.ForceMetadataRefresh() // do not wait for the client's next refresh
 		}
 	}
 	return nil
 }
 
-func (s *kgoSource) ensure(ctx context.Context) error {
-	if s.topicReady {
-		return nil
-	}
-	cctx, cancel := context.WithTimeout(ctx, createTopicTimeout+2*time.Second)
-	defer cancel()
-	switch err := ensureTopic(cctx, s.creator, s.topic); {
-	case err == nil:
-		s.log.Infof("kafka topic %s exists", s.topic)
-	case errors.Is(err, errTopicNotAllowed):
-		// the topic may have been created by someone else: keep going, the fetch tells
-		s.log.Warnf("%v; assuming it exists", err)
-	default:
-		return err
-	}
-	s.topicReady = true
-	return nil
-}
-
 func (s *kgoSource) Poll(ctx context.Context) ([]Record, error) {
-	if err := s.ensure(ctx); err != nil {
+	if err := s.await(ctx); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -136,7 +149,11 @@ func (s *kgoSource) Poll(ctx context.Context) ([]Record, error) {
 			topicMissing = true
 			return
 		}
-		errs = append(errs, withHint(fmt.Errorf("%s/%d: %w", topic, partition, err)))
+		var group *kgo.ErrGroupSession
+		if !errors.As(err, &group) { // a group error belongs to no partition
+			err = fmt.Errorf("%s/%d: %w", topic, partition, err)
+		}
+		errs = append(errs, withHint(err))
 	})
 	var out []Record
 	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
@@ -152,7 +169,8 @@ func (s *kgoSource) Poll(ctx context.Context) ([]Record, error) {
 	if len(out) == 0 {
 		s.cl.AllowRebalance()
 		if len(errs) == 0 && topicMissing {
-			return nil, ErrTopicNotAvailable
+			s.topicSeen, s.missing = false, true
+			return nil, fmt.Errorf("%w: %s", ErrTopicNotAvailable, s.topic)
 		}
 		return nil, errors.Join(errs...)
 	}
