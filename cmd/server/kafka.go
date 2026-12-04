@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"strings"
 	"time"
 
 	"order-service/internal/events"
@@ -24,6 +25,9 @@ func startKafka(ctx context.Context, svc *orders.Service) (stop func(time.Durati
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if ignored := cfg.Security.Ignored(); len(ignored) > 0 {
+		log.Warnf("%s set but not used with KAFKA_SECURITY_PROTOCOL=%s", strings.Join(ignored, ", "), cfg.Security.Protocol)
+	}
 	src, err := events.NewKafkaSource(cfg, log)
 	if err != nil {
 		log.Errorf("kafka consumer NOT started: %v", err)
@@ -37,7 +41,7 @@ func startKafka(ctx context.Context, svc *orders.Service) (stop func(time.Durati
 		Metrics: events.NewMetrics(prometheus.DefaultRegisterer),
 	}
 	g := events.Start(ctx, c)
-	log.Infof("kafka consumer started: topic %s, group %s, %d broker(s); the topic is created if missing", cfg.Topic, cfg.Group, len(cfg.Brokers))
+	log.Infof("kafka consumer started: topic %s, group %s, %d broker(s), %s; the topic is created if missing", cfg.Topic, cfg.Group, len(cfg.Brokers), cfg.Security.Describe())
 	return g.Stop, nil
 }
 

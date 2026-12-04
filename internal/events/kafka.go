@@ -35,7 +35,11 @@ func NewKafkaSource(cfg Config, log *logrus.Logger) (Source, error) {
 	if cfg.Topic == "" {
 		cfg.Topic = cfg.TopicPrefix + Topic
 	}
-	cl, err := kgo.NewClient(
+	secure, err := cfg.Security.options()
+	if err != nil {
+		return nil, fmt.Errorf("kafka client: %w", err)
+	}
+	cl, err := kgo.NewClient(append(secure,
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.ConsumerGroup(cfg.Group),
 		kgo.ConsumeTopics(cfg.Topic),
@@ -45,7 +49,7 @@ func NewKafkaSource(cfg Config, log *logrus.Logger) (Source, error) {
 		// a topic that does not exist yet (nobody has published) is picked up within this time once it appears
 		kgo.MetadataMaxAge(15*time.Second),
 		kgo.WithLogger(kgoLogger{log}),
-	)
+	)...)
 	if err != nil {
 		return nil, fmt.Errorf("kafka client: %w", err)
 	}
@@ -115,7 +119,7 @@ func (s *kgoSource) Poll(ctx context.Context) ([]Record, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, err
+		return nil, withHint(err)
 	}
 	fetches := s.cl.PollFetches(ctx)
 	if fetches.IsClientClosed() {
@@ -132,7 +136,7 @@ func (s *kgoSource) Poll(ctx context.Context) ([]Record, error) {
 			topicMissing = true
 			return
 		}
-		errs = append(errs, fmt.Errorf("%s/%d: %w", topic, partition, err))
+		errs = append(errs, withHint(fmt.Errorf("%s/%d: %w", topic, partition, err)))
 	})
 	var out []Record
 	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
