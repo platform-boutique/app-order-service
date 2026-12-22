@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -10,93 +11,92 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-// fakeBroker answers CreateTopics with a fixed error code (or fails the request) and remembers what was asked.
+// fakeBroker answers a metadata request with a fixed topic error code and partition count (or fails the request) and
+// remembers what was asked.
 type fakeBroker struct {
-	code  int16
-	err   error
-	calls int
-	got   *kmsg.CreateTopicsRequest
+	code       int16
+	partitions int
+	err        error
+	asked      []kmsg.Request
 }
 
 func (f *fakeBroker) Request(_ context.Context, req kmsg.Request) (kmsg.Response, error) {
-	f.calls++
-	f.got = req.(*kmsg.CreateTopicsRequest)
+	f.asked = append(f.asked, req)
 	if f.err != nil {
 		return nil, f.err
 	}
-	resp := kmsg.NewCreateTopicsResponse()
-	rt := kmsg.NewCreateTopicsResponseTopic()
-	rt.Topic = f.got.Topics[0].Topic
+	resp := kmsg.NewPtrMetadataResponse()
+	rt := kmsg.NewMetadataResponseTopic()
 	rt.ErrorCode = f.code
+	for i := range f.partitions {
+		p := kmsg.NewMetadataResponseTopicPartition()
+		p.Partition = int32(i)
+		rt.Partitions = append(rt.Partitions, p)
+	}
 	resp.Topics = append(resp.Topics, rt)
-	return &resp, nil
+	return resp, nil
 }
 
-func TestEnsureTopicAsksForTheBrokerDefaults(t *testing.T) {
-	b := &fakeBroker{}
-	if err := ensureTopic(context.Background(), b, "dev.orders.placed"); err != nil {
+// KF-8: the only thing asked about the topic is its metadata, with automatic creation forbidden.
+func TestDescribeTopicNeverCreates(t *testing.T) {
+	b := &fakeBroker{partitions: 6}
+	if err := describeTopic(context.Background(), b, "dev.orders.placed"); err != nil {
 		t.Fatal(err)
 	}
-	r := b.got.Topics[0]
-	if r.Topic != "dev.orders.placed" || r.NumPartitions != -1 || r.ReplicationFactor != -1 {
+	r, ok := b.asked[0].(*kmsg.MetadataRequest)
+	if !ok || len(b.asked) != 1 {
+		t.Fatalf("asked: %d requests, first %T", len(b.asked), b.asked[0])
+	}
+	if r.AllowAutoTopicCreation || len(r.Topics) != 1 || *r.Topics[0].Topic != "dev.orders.placed" {
 		t.Fatalf("request: %+v", r)
 	}
-	if b.got.TimeoutMillis <= 0 {
-		t.Errorf("no broker-side timeout: %d", b.got.TimeoutMillis)
-	}
 }
 
-func TestEnsureTopicExistingTopicIsSuccess(t *testing.T) {
-	if err := ensureTopic(context.Background(), &fakeBroker{code: kerr.TopicAlreadyExists.Code}, "orders.placed"); err != nil {
-		t.Fatalf("existing topic: %v", err)
+func TestDescribeTopicAnswers(t *testing.T) {
+	ctx := context.Background()
+	for name, b := range map[string]*fakeBroker{
+		"unknown topic":        {code: kerr.UnknownTopicOrPartition.Code},
+		"no leader yet":        {code: kerr.LeaderNotAvailable.Code},
+		"no partitions listed": {},
+	} {
+		if err := describeTopic(ctx, b, "orders.placed"); !errors.Is(err, ErrTopicNotAvailable) {
+			t.Errorf("%s: %v, want ErrTopicNotAvailable", name, err)
+		}
 	}
-}
-
-func TestEnsureTopicErrors(t *testing.T) {
-	err := ensureTopic(context.Background(), &fakeBroker{code: kerr.TopicAuthorizationFailed.Code}, "orders.placed")
-	if !errors.Is(err, errTopicNotAllowed) {
-		t.Errorf("authorization failure = %v, want errTopicNotAllowed", err)
+	err := describeTopic(ctx, &fakeBroker{code: kerr.TopicAuthorizationFailed.Code}, "orders.placed")
+	if errors.Is(err, ErrTopicNotAvailable) || !errors.Is(err, kerr.TopicAuthorizationFailed) {
+		t.Errorf("authorization failure = %v", err)
 	}
-	err = ensureTopic(context.Background(), &fakeBroker{code: kerr.InvalidReplicationFactor.Code}, "orders.placed")
-	if err == nil || errors.Is(err, errTopicNotAllowed) {
-		t.Errorf("replication error = %v, want a plain error", err)
+	if got := withHint(err).Error(); !strings.Contains(got, "Read and Describe on the topic") {
+		t.Errorf("no hint: %s", got)
 	}
 	boom := errors.New("broker unreachable")
-	if err := ensureTopic(context.Background(), &fakeBroker{err: boom}, "orders.placed"); !errors.Is(err, boom) {
+	if err := describeTopic(ctx, &fakeBroker{err: boom}, "orders.placed"); !errors.Is(err, boom) {
 		t.Errorf("request error = %v, want the broker error wrapped", err)
 	}
 }
 
-func newSource(b requester) *kgoSource {
+// While the topic is not there every Poll asks again; once it was described it is not asked any more.
+func TestSourceAsksUntilTheTopicIsThere(t *testing.T) {
+	var logs lockedBuffer
 	l := logrus.New()
-	l.SetOutput(discard{})
-	return &kgoSource{creator: b, log: l, topic: "orders.placed"}
-}
-
-type discard struct{}
-
-func (discard) Write(p []byte) (int, error) { return len(p), nil }
-
-// While the broker cannot be asked, every Poll tries again; after a success it is not asked any more.
-func TestSourceCreatesTheTopicOnceBrokerAnswers(t *testing.T) {
-	b := &fakeBroker{err: errors.New("down")}
-	s := newSource(b)
-	if err := s.ensure(context.Background()); err == nil || s.topicReady {
-		t.Fatalf("down broker: err=%v ready=%v", err, s.topicReady)
+	l.SetOutput(&logs)
+	b := &fakeBroker{code: kerr.UnknownTopicOrPartition.Code}
+	s := &kgoSource{meta: b, log: l, topic: "orders.placed"}
+	for range 3 {
+		if _, err := s.Poll(context.Background()); !errors.Is(err, ErrTopicNotAvailable) {
+			t.Fatalf("missing topic: %v", err)
+		}
 	}
-	b.err = nil
-	if err := s.ensure(context.Background()); err != nil || !s.topicReady {
-		t.Fatalf("up broker: err=%v ready=%v", err, s.topicReady)
+	b.code, b.partitions = 0, 6
+	if err := s.await(context.Background()); err != nil || !s.topicSeen {
+		t.Fatalf("topic there: err=%v seen=%v", err, s.topicSeen)
 	}
-	calls := b.calls
-	if err := s.ensure(context.Background()); err != nil || b.calls != calls {
-		t.Fatalf("asked again after success: calls %d -> %d (err %v)", calls, b.calls, err)
+	asked := len(b.asked)
+	if err := s.await(context.Background()); err != nil || len(b.asked) != asked {
+		t.Fatalf("asked again: %d -> %d (err %v)", asked, len(b.asked), err)
 	}
-}
-
-func TestSourceGoesOnWhenCreatingIsNotAllowed(t *testing.T) {
-	s := newSource(&fakeBroker{code: kerr.TopicAuthorizationFailed.Code})
-	if err := s.ensure(context.Background()); err != nil || !s.topicReady {
-		t.Fatalf("err=%v ready=%v: an ACL that forbids creating must not stop the consumer", err, s.topicReady)
+	if !strings.Contains(logs.String(), "kafka topic orders.placed is there now") {
+		t.Errorf("log: %s", logs.String())
 	}
 }

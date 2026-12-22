@@ -325,10 +325,10 @@ func TestKafkaPendingBecomesPlaced(t *testing.T) {
 	rc.stop(t)
 }
 
-// The consumer starts while its topic does not exist (nobody has published yet): it creates the topic itself
-// (CODE-09) and then handles the first event. The topic name carries KAFKA_TOPIC_PREFIX (FUT-03). The broker
-// decides partitions and replication (the test broker: KAFKA_NUM_PARTITIONS=3).
-func TestKafkaConsumerCreatesAMissingTopicWithPrefix(t *testing.T) {
+// The consumer starts while its topic does not exist: it waits and says so, and never creates it (KF-8), not even on a
+// broker with automatic topic creation on (the throwaway test broker's default). Once someone else has declared the
+// topic it is consumed from the start. The topic name carries KAFKA_TOPIC_PREFIX (FUT-03).
+func TestKafkaConsumerWaitsForAMissingTopicAndNeverCreatesIt(t *testing.T) {
 	brokers := kafkaBrokers(t)
 	svc, _, _ := setup(t)
 	prefix := uniq("it") + "."
@@ -341,36 +341,70 @@ func TestKafkaConsumerCreatesAMissingTopicWithPrefix(t *testing.T) {
 	id := uniq("ord")
 	createPending(t, svc, id)
 
-	rc := startConsumer(t, brokers, cfg.Topic, uniq("g"), svc) // the topic is NOT created by the test
+	var logs syncBuffer
+	l := logrus.New()
+	l.SetOutput(&logs)
+	src, err := events.NewKafkaSource(cfg, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &events.Consumer{Source: src, Handler: &events.ConfirmHandler{Orders: svc, Log: l}, Log: l, Metrics: events.NewMetrics(prometheus.NewRegistry())}
+	g := events.Start(context.Background(), c)
+	t.Cleanup(func() { g.Stop(15 * time.Second) })
+	until(t, "the consumer to say that it waits", func() bool { return strings.Contains(logs.String(), "waiting for topic") })
+	time.Sleep(7 * time.Second) // several checks, and a metadata refresh of the client
+	if topicExists(t, brokers, cfg.Topic) {
+		t.Fatal("the consumer created the topic")
+	}
+
+	createTopic(t, brokers, cfg.Topic) // by someone else
+	produceEvent(t, brokers, cfg.Topic, id, "TRK-1", "TXN-1")
+	until(t, "order PLACED once the topic was declared", isPlaced(t, svc, id))
+	if !g.Stop(15 * time.Second) {
+		t.Error("consumer did not stop")
+	}
+	if !strings.Contains(logs.String(), "is there now") {
+		t.Errorf("log: %s", logs.String())
+	}
+}
+
+// Stopping while the topic is missing is quick.
+func TestKafkaConsumerStopsWhileTheTopicIsMissing(t *testing.T) {
+	brokers := kafkaBrokers(t)
+	svc, _, _ := setup(t)
+	rc := startConsumer(t, brokers, uniq("never.declared"), uniq("g"), svc)
+	time.Sleep(3 * time.Second)
+	rc.stop(t)
+}
+
+// topicExists asks for the topic's metadata without letting the broker create it.
+func topicExists(t *testing.T, brokers, topic string) bool {
+	t.Helper()
 	cl, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(brokers, ",")...))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cl.Close()
-	until(t, "the consumer to create the topic", func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return topicHasLeaders(ctx, cl, cfg.Topic, 3) == nil
-	})
-	if getOrder(t, svc, id).Status != pb.OrderStatus_ORDER_STATUS_PENDING {
-		t.Fatal("order changed without an event")
+	ctx, cancel := context.WithTimeout(context.Background(), kafkaWait)
+	defer cancel()
+	req := kmsg.NewPtrMetadataRequest()
+	req.AllowAutoTopicCreation = false
+	rt := kmsg.NewMetadataRequestTopic()
+	rt.Topic = &topic
+	req.Topics = append(req.Topics, rt)
+	resp, err := req.RequestWith(ctx, cl)
+	if err != nil || len(resp.Topics) != 1 {
+		t.Fatalf("metadata of %s: %v", topic, err)
 	}
-	produceEvent(t, brokers, cfg.Topic, id, "TRK-1", "TXN-1")
-	until(t, "order PLACED from the topic the consumer created", isPlaced(t, svc, id))
-	rc.stop(t)
-}
-
-// A second start finds the topic and leaves it alone (TOPIC_ALREADY_EXISTS is success).
-func TestKafkaConsumerLeavesAnExistingTopicAlone(t *testing.T) {
-	brokers := kafkaBrokers(t)
-	svc, _, _ := setup(t)
-	topic := newTopic(t, brokers) // 3 partitions, created by the test
-	id := uniq("ord")
-	createPending(t, svc, id)
-	rc := startConsumer(t, brokers, topic, uniq("g"), svc)
-	produceEvent(t, brokers, topic, id, "TRK-1", "TXN-1")
-	until(t, "order PLACED", isPlaced(t, svc, id))
-	rc.stop(t)
+	switch e := kerr.ErrorForCode(resp.Topics[0].ErrorCode); {
+	case e == nil:
+		return true
+	case errors.Is(e, kerr.UnknownTopicOrPartition):
+		return false
+	default:
+		t.Fatalf("metadata of %s: %v", topic, e)
+		return false
+	}
 }
 
 func TestKafkaDuplicatesAndSkippedRecords(t *testing.T) {

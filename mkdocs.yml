@@ -16,6 +16,8 @@ nav:
       - "1. One Postgres per service": adr/0001-one-postgres-per-service.md
       - "2. Computed order status": adr/0002-computed-order-status.md
       - "3. Kafka consumer": adr/0003-orders-placed-consumer.md
+      - "4. Secured Kafka, declared topic": adr/0004-secured-kafka-declared-topic.md
+      - "5. Logs from stdout": adr/0005-logs-from-stdout.md
 theme:
   name: material
   features:

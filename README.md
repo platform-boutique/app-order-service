@@ -2,7 +2,7 @@
 
 ## Purpose and place in the shop
 
-A gRPC service that stores the orders of the Everly shop and reports their tracking status. Checkout writes an order as `PENDING` before it charges the card, then marks it `PLACED` (or `FAILED`). After that the status shown to clients advances with the age of the order (`PLACED` -> `PROCESSING` -> `SHIPPED` -> `DELIVERED`): it is **computed on every read**, nothing is stored for it and no timer runs. Orders belong to a session id and, once the buyer is signed in, also to a user (`ClaimOrders` hands the orders of an anonymous session to a user after login). The service owns its own Postgres database and creates the schema with embedded migrations at start-up. With `KAFKA_BROKERS` set it also consumes the topic `orders.placed` and confirms a still-`PENDING` order from the event (self-healing when checkout's `ConfirmOrder` call was lost).
+A gRPC service that stores the orders of the Everly shop and reports their tracking status. Checkout writes an order as `PENDING` before it charges the card, then marks it `PLACED` (or `FAILED`). After that the status shown to clients advances with the age of the order (`PLACED` -> `PROCESSING` -> `SHIPPED` -> `DELIVERED`): it is **computed on every read**, nothing is stored for it and no timer runs. Orders belong to a session id and, once the buyer is signed in, also to a user (`ClaimOrders` hands the orders of an anonymous session to a user after login). The service owns its own Postgres database and creates the schema with embedded migrations at start-up. With `KAFKA_BROKERS` set it also consumes the topic `orders.placed` (optionally over TLS with SASL/SCRAM) and confirms a still-`PENDING` order from the event (self-healing when checkout's `ConfirmOrder` call was lost). The topic is declared outside the service, which never creates it.
 
 Context diagram and the main flow as sequence diagram: [`docs/architecture.md`](docs/architecture.md).
 
@@ -15,7 +15,7 @@ Context diagram and the main flow as sequence diagram: [`docs/architecture.md`](
 | State | Postgres (`orders`, `order_items`) via `DATABASE_URL` |
 | Depends on | its own Postgres (required); Kafka broker (optional, `KAFKA_BROKERS`); OTLP collector and Pyroscope (optional) |
 | Called by | checkout-service (`CreateOrder`, `ConfirmOrder`, `FailOrder`), frontend (`ListOrders`, `GetOrder`, `ClaimOrders`); see `local/compose.yaml` in the workspace |
-| Consumes | topic `orders.placed` (published by checkout-service) |
+| Consumes | topic `orders.placed` (published by checkout-service; must exist) |
 | gRPC reflection | enabled |
 
 ## Status
@@ -32,7 +32,7 @@ SKIP_BUILD=1 local/up.sh         # reuse images
 local/rebuild.sh order-service   # rebuild and recreate only this service
 ```
 
-Run the tests (these were run on 2026-11-13, see Develop):
+Run the tests (last run on 2026-12-04, see Develop):
 
 ```bash
 GOTOOLCHAIN=auto go vet ./... && GOTOOLCHAIN=auto go test -race -count=1 ./...
@@ -67,7 +67,7 @@ Events: with `KAFKA_BROKERS` set the service consumes `orders.placed` (key = ord
 
 ## Configuration
 
-Every variable read by the code (`grep -rn 'Getenv\|getenv'` over `cmd/` and `internal/`, checked 2026-11-13). All configuration is by environment; there is no config file.
+Every variable read by the code (`grep -rn 'Getenv\|getenv'` over `cmd/` and `internal/`, checked 2026-12-04). All configuration is by environment; there is no config file.
 
 | Variable | Default | Required | Meaning |
 |---|---|---|---|
@@ -78,7 +78,12 @@ Every variable read by the code (`grep -rn 'Getenv\|getenv'` over `cmd/` and `in
 | `ORDER_DELIVERED_AFTER` | `6m` | no | Offset at which it becomes `DELIVERED`. Must satisfy `0 < processing < shipped < delivered`, otherwise the process exits at start-up |
 | `KAFKA_BROKERS` | empty (consumer off) | no | Comma-separated bootstrap servers, e.g. `kafka:9092`. Empty: no consumer, no Kafka metrics registered |
 | `KAFKA_CONSUMER_GROUP` | `order-service` | no | Consumer group of the `orders.placed` consumer (never prefixed) |
-| `KAFKA_TOPIC_PREFIX` | empty | no | Put in front of the topic name, `dev.` gives `dev.orders.placed`, so several environments can share one cluster. Letters, digits, `.`, `_`, `-` only; anything else stops the start with an error. Checkout must publish to the same prefixed name. The consumer creates the topic when it is missing (broker default partitions and replication) |
+| `KAFKA_TOPIC_PREFIX` | empty | no | Put in front of the topic name, `dev.` gives `dev.orders.placed`, so several environments can share one cluster. Letters, digits, `.`, `_`, `-` only; anything else stops the start with an error. Checkout must publish to the same prefixed name. The service does not create the topic: it must exist under the prefixed name |
+| `KAFKA_SECURITY_PROTOCOL` | empty (`PLAINTEXT`) | no | `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` or `SASL_SSL` (any case). Unset or empty: plaintext without authentication. In the cluster `SASL_SSL`. With TLS the broker's certificate and host name are always verified. This and the four variables below are read only when `KAFKA_BROKERS` is set; an unknown or incomplete combination stops the start (exit 1, one JSON log line), a variable the protocol does not use gives one warning |
+| `KAFKA_SASL_MECHANISM` | none | with `SASL_*` | `SCRAM-SHA-512` or `SCRAM-SHA-256` |
+| `KAFKA_SASL_USERNAME` | none | with `SASL_*` | Kafka user of the service |
+| `KAFKA_SASL_PASSWORD` | none | with `SASL_*` | Secret. Taken as it is, never logged, read at start (a rotated one needs a restart) |
+| `KAFKA_SSL_CA_FILE` | empty (system trust store) | no | PEM file with the CA that signed the brokers' certificates (`SSL`, `SASL_SSL`). Read at start; a file that cannot be read or holds no certificate stops the start |
 | `REQUEST_TIMEOUT` | `5s` | no | Server-side bound of every unary call (Go duration, at least `100ms`; `0` switches the bound off). A call without a deadline gets this one, a longer caller deadline is shortened to it; the context reaches every database query. A value that does not parse keeps `5s` with a warning |
 | `HOSTNAME` | OS hostname | no | Used as `service.instance.id` (the pod name in Kubernetes) |
 | `METRICS_PORT` | `9090` | no | Port of the Prometheus `/metrics` endpoint (scraped by Alloy). A value that is not a port falls back to `9090` with a warning |
@@ -86,7 +91,8 @@ Every variable read by the code (`grep -rn 'Getenv\|getenv'` over `cmd/` and `in
 | `LOG_LEVEL` | `info` | no | `debug`, `info`, `warn` or `error`; anything else falls back to `info` with a warning |
 | `SERVICE_VERSION` | build info, else `dev` | no | `service.version`, the `version` log field and the `build_info` label. Fallbacks in order: ldflags `-X <module>/internal/obs.Version=...` (and `.Commit=`, `.BuildTime=`), the VCS revision Go embeds in the binary (12 characters, `-dirty` if modified), `dev` |
 | `DEPLOYMENT_ENVIRONMENT` | `local` | no | `deployment.environment` on every signal and the Pyroscope tag `environment` |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (telemetry off) | no | OTLP/**gRPC** endpoint for **traces, metrics and logs**, e.g. `http://alloy:4317`. Telemetry is on only if this is a valid absolute http(s) URL; empty or malformed means off (one warning, never a crash). The legacy `COLLECTOR_SERVICE_ADDR` and `ENABLE_TRACING` are no longer read |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (telemetry off) | no | OTLP/**gRPC** endpoint for **traces, metrics and logs** (logs: see `OTEL_LOGS_EXPORTER`), e.g. `http://alloy:4317`. Telemetry is on only if this is a valid absolute http(s) URL; empty or malformed means off (one warning, never a crash). The legacy `COLLECTOR_SERVICE_ADDR` and `ENABLE_TRACING` are no longer read |
+| `OTEL_LOGS_EXPORTER` | unset (`otlp`) | no | `none` (trimmed, any case): the logs are not pushed over OTLP, they are on stdout only; traces, metrics and profiles are not affected. In the cluster `none`, where a collector reads stdout. Unset or `otlp`: pushed; another value gives a warning and pushes |
 | `OTEL_SDK_DISABLED` | unset | no | `true` (trimmed, case-insensitive) forces everything off: OTLP export and profiling, even if an endpoint or `PYROSCOPE_ADDR` is set |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | no | Documented knob; only gRPC is implemented, the value is not read |
 | `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | SDK default (`parentbased_always_on`) | no | Standard OpenTelemetry sampler variables, read by the SDK (tested for `always_on` and `always_off`) |
@@ -106,7 +112,7 @@ Start-up: the gRPC server listens at once (health `NOT_SERVING`); a background l
 |---|---|---|
 | **Traces** | OpenTelemetry (`otelgrpc` handlers), OTLP/gRPC exporter (batch processor, queue bounded at 2048), W3C TraceContext + Baggage propagated to every downstream call. **Kafka consumer span:** each `orders.placed` record is handled inside a CONSUMER span `orders.placed process` (`messaging.system=kafka`, `messaging.destination.name`, `messaging.operation=process`, `messaging.kafka.consumer.group=order-service`, partition, offset) that is a child of the producer span named by the record's `traceparent` header; a record with missing or malformed headers starts a new root trace and is handled normally (unit-tested; the end-to-end trace through Kafka is not run here). Sampler from `OTEL_TRACES_SAMPLER` (SDK default `parentbased_always_on`) | Alloy `:4317` -> Tempo |
 | **Metrics** | Prometheus default registry: `grpc_server_*` (go-grpc-prometheus with handling-time histogram), Go runtime and process metrics, `order_service_kafka_*` (below). Served as Prometheus text on `:9090/metrics` (`METRICS_PORT`) and, because the same registry is bridged into OpenTelemetry, also pushed over OTLP every 15 s (metric names identical). Plus `build_info{service,version,commit} 1`, `order_service_orders_total{event}` (committed state changes: `created`, `placed`, `failed`; replays are not counted) | Alloy scrapes `:9090` -> Mimir |
-| **Logs** | `logrus`, one JSON object per line on stdout, plus an OTLP/gRPC hook (`otellogrus`); handlers (`internal/orders`) and the Kafka consumer log with `log.WithContext(ctx)`, so those lines carry `trace_id`/`span_id` while a span is recording (the span only exists when telemetry is on: without an OTLP endpoint the SDK is not installed and no ids are written). Card data does not exist here; the order e-mail, address and session id are never logged | stdout -> Alloy -> Loki; OTLP -> Alloy -> Loki |
+| **Logs** | `logrus`, one JSON object per line on stdout, plus an OTLP/gRPC hook (`otellogrus`) unless `OTEL_LOGS_EXPORTER=none`; library output (OpenTelemetry SDK errors, Go's standard `log`) goes through the same logger; handlers (`internal/orders`) and the Kafka consumer log with `log.WithContext(ctx)`, so those lines carry `trace_id`/`span_id` while a span is recording (the span only exists when telemetry is on: without an OTLP endpoint the SDK is not installed and no ids are written). Card data does not exist here; the order e-mail, address and session id are never logged | stdout -> node collector -> Loki (cluster); OTLP -> Alloy -> Loki (local stack) |
 | **Profiles** | Pyroscope Go SDK (CPU, alloc/in-use objects and space, goroutines, mutex, block), only with `PYROSCOPE_ADDR`; tags `service_name`, `version`, `environment` | Pyroscope |
 
 **Telemetry contract** (the code is `internal/obs`, the same package in every Go service): telemetry is on only if `OTEL_EXPORTER_OTLP_ENDPOINT` is a valid absolute http(s) URL; `OTEL_SDK_DISABLED=true` forces everything off (profiling too); profiling only with `PYROSCOPE_ADDR`. Start never waits for the collector (the exporters connect in the background) and on SIGTERM the flush is cut off after 4 s, so a blackholed collector cannot hold the process (unit-tested with a listener that never answers: start and shutdown both return within the bound).
@@ -115,7 +121,7 @@ Start-up: the gRPC server listens at once (health `NOT_SERVING`); a background l
 
 **Log shape** (one shape for all services): `timestamp` (RFC 3339, UTC, milliseconds), `severity` (`debug`, `info`, `warning`, `error`), `message`, `service`, `version`, `trace_id` and `span_id` (hex, only while a valid span is active, never empty or all zeros), `request_id` (when the caller sent one), `error` (string, on errors), plus the call's own fields (for example `order_id`). Level from `LOG_LEVEL`. `trace_id`/`span_id` come from the context of the log call: handlers and clients log with `log.WithContext(ctx)`, the formatter reads the span from it. Calls without a context (startup, background work) have no ids. No card data, tokens or e-mail addresses are logged.
 
-**Startup and version**: the first line is `message: "starting"` with `version`, `commit` and `environment`; `version`/`commit` come from `SERVICE_VERSION`, ldflags `-X <module>/internal/obs.Version=` / `.Commit=`, or the VCS data Go embeds (no Dockerfile change was made: without any of them a container image reports `version: "dev"`, `commit: "unknown"`). Panics are logged as one JSON line (`message: "panic"`, `error`) before the process dies; a startup error is one JSON error line, exit 1.
+**Startup and version**: the first line is `message: "starting"` with `version`, `commit` and `environment`; `version`/`commit` come from `SERVICE_VERSION`, ldflags `-X <module>/internal/obs.Version=` / `.Commit=`, or the VCS data Go embeds (no Dockerfile change was made: without any of them a container image reports `version: "dev"`, `commit: "unknown"`). An uncaught panic in `main` or in the service's own goroutines is one JSON line (`message: "panic"`, `error`, `stack`) and exit code 2, without the runtime's dump; a handler panic is answered `INTERNAL` and logged with `stack`; a startup error is one JSON error line, exit 1. While the collector is away the SDK's export errors are `message: "opentelemetry error"` warnings, one per kind and minute (`suppressed` counts the others).
 
 **pprof** is off. `PPROF_ADDR=127.0.0.1:6060` starts a separate listener; it is never on the metrics port.
 
@@ -144,19 +150,19 @@ Migrations: [goose](https://github.com/pressly/goose) SQL files in `internal/ord
 
 Requirements: Go 1.26 (`GOTOOLCHAIN=auto` fetches it), Docker for integration tests, [`grpcurl`](https://github.com/fullstorydev/grpcurl) for manual calls. Layout: `cmd/server/` (entry point, health, Kafka start), `internal/obs/` (telemetry, logs, build_info, metrics server), `internal/orders/` (service, validation, store, migrations), `internal/events/` (Kafka consumer), `proto/`, `tests/integration/`.
 
-| Step | Command | Result on 2026-11-13 (rows marked 2026-11-21 were run again on `origin/main`) |
+| Step | Command | Result on 2026-12-04 (branch `final/order-service`) |
 |---|---|---|
-| Vet + unit tests | `go vet ./... && go test -race -count=1 ./...` | run, passed; run again 2026-11-21: passed |
-| Format | `gofmt -l .` | run, no files listed; run again 2026-11-22: none |
-| Lint | `golangci-lint run ./...` (config `.golangci.yaml`, v2 default linters) | run 2026-11-22 with golangci-lint v2.14.0 (the version CI pins), 0 issues; also with `--build-tags integration`, 0 issues |
-| Integration (Postgres) | see below | run on 2026-11-22 with `-race` against a throwaway `postgres:17-alpine` together with the Kafka tests below: 23 tests passed, none skipped (earlier runs by the author are recorded in `docs/development.md`) |
-| Integration (Kafka) | see below | run on 2026-11-22 against a throwaway single-node `apache/kafka:4.3.2` with `TEST_KAFKA_CONTAINER` set: all Kafka tests passed, including the broker restart and the broker unavailable at start |
-| Vulnerability / security scan | `govulncheck ./...`, `gosec -exclude-generated ./...` | run 2026-11-22: govulncheck `No vulnerabilities found`; gosec 0 issues (29 files) |
-| Image | `docker build -t platform-demo/order-service:local .` | run 2026-11-22 (linux/amd64, 51 MB, runs as 10001:10001, exec-form healthcheck) |
-| Docs | `mkdocs build --strict` (mkdocs 1.6.1 + mkdocs-techdocs-core 1.7.1, Python 3.12 venv made with uv) and the link check `python3 -I tools/check-md-links.py .` from `platform-demo-workflows` (relative links in `README.md` and `docs/`) | run, passed; run again 2026-11-21, both passed |
-| Image scan | `trivy image --severity CRITICAL,HIGH --exit-code 1 platform-demo/order-service:local` | run 2026-11-22: CRITICAL and HIGH 0 |
-| Secret scan | `pre-commit run --all-files` (`.pre-commit-config.yaml`, gitleaks) or `gitleaks git --redact` | run 2026-11-22 with the gitleaks binary of the pre-commit cache (`gitleaks git --redact`, full history): no leaks found |
-| Workflow lint | `actionlint` | run 2026-11-21 (actionlint 1.7.12), no findings |
+| Vet + unit tests | `go vet ./... && go test -race -count=1 ./...` | passed; statement coverage 69.6 % without the generated `proto/` code |
+| Format | `gofmt -l .` | no files listed |
+| Lint | `golangci-lint run ./...` (config `.golangci.yaml`, v2 default linters) | golangci-lint v2.14.0 (the version CI pins): 0 issues, also with `--build-tags integration` |
+| Integration (Postgres) | see below | with `-race` against a throwaway `postgres:17-alpine` together with the Kafka tests below: 23 tests passed, the 5 secured Kafka tests skipped there |
+| Integration (Kafka) | see below | throwaway single-node `apache/kafka:4.3.2` with `TEST_KAFKA_CONTAINER` set: all passed, including the broker restart, the broker unavailable at start and the missing topic. Secured broker (TLS, SASL/SCRAM, ACLs; [`docs/development.md`](docs/development.md)): 5 tests passed |
+| Vulnerability / security scan | `govulncheck ./...`, `gosec -exclude-generated ./...` | govulncheck `No vulnerabilities found`; gosec 2.29.0: 0 issues (31 files) |
+| Image | `docker build -t platform-demo/order-service:local .` | linux/amd64, 62 MB in `docker image ls` (17 MB compressed content), runs as 10001:10001, exec-form healthcheck healthy |
+| Docs | `mkdocs build --strict` (mkdocs 1.6.1 + mkdocs-techdocs-core 1.7.1, Python 3.12 venv made with uv) and the link check `python3 -I tools/check-md-links.py .` from `platform-demo-workflows` (relative links in `README.md` and `docs/`) | both passed |
+| Image scan | `trivy image --severity CRITICAL,HIGH --exit-code 1 platform-demo/order-service:local` | Trivy 0.76.0: CRITICAL and HIGH 0 |
+| Secret scan | `pre-commit run --all-files` (`.pre-commit-config.yaml`, gitleaks) or `gitleaks git --redact` | `gitleaks git --redact` (binary of the pre-commit cache), full history: no leaks found |
+| Workflow lint | `actionlint` | no findings |
 
 Integration tests (build tag `integration`, each test creates and drops its own database; Kafka tests skip without `TEST_KAFKA_BROKERS`):
 
@@ -177,7 +183,7 @@ Regenerate the Go code after editing the proto: `protoc -I proto --go_out=proto 
 - **Health:** `grpc.health.v1` on the service port, empty service name and `hipstershop.orders.OrderService`. `NOT_SERVING` until the migrations are done, and again whenever the Postgres ping fails (checked every 5 s); handlers answer `UNAVAILABLE` meanwhile. Kafka is never part of the health. The image `HEALTHCHECK` runs `/app/order-service healthcheck` (exit 0 only on `SERVING`).
 - **Shutdown:** on SIGTERM/SIGINT health goes `NOT_SERVING`; `GracefulStop` and the Kafka consumer (finish and commit the current record, leave the group) run in parallel for at most 5 s (then `Stop`); the pool is closed (at most 1 s); telemetry and profiles are flushed and the metrics server stops (at most 3 s, so a blackholed collector cannot hold the process); exit 0. At most 9 s in total inside the 10 s of CODE-04, and a watchdog ends the process with exit 1 at 10 s if something else hangs.
 - **Scaling:** stateless except for Postgres, so several replicas are possible: migrations are serialised by the advisory lock, Kafka consumers share the group `order-service`. Computed status uses the clock of the replica that answers (see limits). Multi-replica operation was not run.
-- **Image:** Alpine runtime, user `10001:10001`, `EXPOSE 8085 9090`, about 12 MB when last built.
+- **Image:** Alpine runtime (its packages are upgraded during the build), user `10001:10001`, `EXPOSE 8085 9090`, about 17 MB compressed (2026-12-04).
 - Runbook entries and failure behaviour: [`docs/operations.md`](docs/operations.md).
 
 ## Known limits
@@ -186,8 +192,9 @@ Regenerate the Go code after editing the proto: `protoc -I proto --go_out=proto 
 - The computed status uses the clock of the replica that serves the call; replicas with skewed clocks can show a stage a moment early or late.
 - `zip_code` is an `int32` to stay compatible with `hipstershop.Address`: postal codes with letters or leading zeros do not fit.
 - Offset paging (page limit 1,000,000); `ListOrders` reads the total and the page in separate statements.
-- Kafka: PLAINTEXT without authentication only; a permanently failing record is retried forever by design (later records wait behind it).
-- Not run: arm64 build (amd64 only by decision), more than one replica, a multi-broker cluster, a live collector and Pyroscope. The image with the Kafka consumer was run in the compose stack on 2026-11-22 (smoke 87/87 three times; checkout events confirmed orders through Kafka, consumer lag 0).
+- Kafka: the topic must be declared by whoever runs the broker; password and CA file are read at start (rotation needs a restart); a permanently failing record is retried forever by design (later records wait behind it).
+- Logs: runtime dumps (fatal errors, `SIGQUIT`, `SIGABRT`) and panics in goroutines started by libraries are still plain multi-line text.
+- Not run: arm64 build (amd64 only by decision), more than one replica, a multi-broker cluster, a Strimzi cluster, a live collector and Pyroscope, the whole-shop smoke test with these changes. Run on 2026-12-04 with the image: the secured local broker (order confirmed from an event, topic creation refused, missing topic, wrong password, wrong CA) and an unresolvable collector with the log push off. The whole shop with the Kafka consumer was last run on 2026-11-22 (smoke 87/87 three times, consumer lag 0).
 
 ## License
 
